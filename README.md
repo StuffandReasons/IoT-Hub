@@ -1,79 +1,80 @@
-# Hybrid IoT Sensor Hub for Field Monitoring
+# Hybrid IoT Sensor Hub
 
-This project implement a hybrid IoT sensor hub developed as part of ongoing research with **Professor Matthew Caesar**. The system is designed to support experimental field deployments by combining low-level microcontroller sensing with Linux-based orchestration on a Raspberry Pi.
+Raspberry Pi and Arduino Nano sensor-acquisition prototype developed in connection with research under Professor Matthew Caesar at UIUC. Low-level sensor sampling runs on a microcontroller; a Python process aggregates telemetry, monitors local I/O and triggers event-driven camera captures on Linux.
 
-The goal of this project is to create a reliable, extensible sensor platform that can collect environmental, motion, and proximity data while maintaining deterministic behavior under real-world conditions.
+<p align="center"><img src="https://raw.githubusercontent.com/jshivak-public/james-shivak-portfolio/main/public/projects/iot-sensor-hub/iot-demo-poster.webp" alt="Sensor hub hardware and live telemetry demonstration" width="760"></p>
 
-## System Architecture
+[Engineering portfolio and hardware demo](https://james-shivak-portfolio.vercel.app)
 
-The sensor hub follows a **hybrid MCU → Linux architecture**:
+## Architecture
 
-- An **Arduino Nano** handles low-level, timing-sensitive sensor reads.
-- A **Raspberry Pi** runs Linux and manages orchestration, logging, and event-driven actions.
-- Communication between the Nano and Pi occurs over **UART** using `/dev/serial0`.
+```mermaid
+flowchart LR
+  MQ["MQ gas sensor"] --> Nano["Arduino Nano"]
+  US["HC-SR04"] --> Nano
+  BMP["BMP280"] --> Nano
+  Nano --> OLED["SSD1306 display"]
+  Nano -->|9600 baud UART| Pi["Raspberry Pi"]
+  PIR["PIR motion"] --> Pi
+  DHT["DHT11"] --> Pi
+  IMU["MPU6050"] --> Pi
+  Pi --> Console["Live telemetry table"]
+  Pi --> Camera["Camera capture on motion edges"]
+```
 
-This split design isolates real-time sensor acquisition from Linux scheduling jitter, allowing the system to remain responsive even under load.
+| Interface | Implementation |
+|---|---|
+| Nano analog input | MQ raw ADC value on A0 |
+| Nano ultrasonic | TRIG D9, ECHO D2; 30 ms echo timeout |
+| Nano I²C | BMP280 (0x76 or 0x77), 128 × 64 OLED (0x3C) |
+| Nano → Pi UART | 9600 baud, `/dev/serial0`, newline-delimited key/value records |
+| Pi GPIO | PIR on BCM 17; DHT11 on BCM 4 |
+| Pi I²C | MPU6050 on bus 1, address 0x68 |
+| Pi camera | `rpicam-still`, minimum 2 seconds between captures |
 
-## Sensor Subsystems
+## Engineering decisions
 
-### Arduino Nano (MCU Layer)
+- The Nano samples sensors and sends a record after each loop (500 ms delay plus acquisition/display time).
+- A dedicated UART reader thread parses serial data and updates lock-protected state. The main loop snapshots the latest record and displays local and remote readings.
+- PIR transitions start camera work on background threads; rate limiting prevents closely spaced capture attempts.
+- Ultrasonic reads have a timeout; selected unavailable DHT/IMU fields render as `NA`. UART open failure returns from the reader thread, so a restart may be needed.
+- The Pi's display loop sleeps two seconds between iterations. This is a best-effort Linux telemetry loop, not a hard real-time guarantee.
 
-The Arduino Nano is responsible for directly interfacing with sensors that require precise timing or blocking operations:
+Example serial record (illustrative values):
 
-- MQ gas sensor (analog)
-- HC-SR04 ultrasonic distance sensor
-- BMP280 temperature and pressure sensor
-- OLED display for local feedback and debugging
+```text
+MQ=312 DIST_CM=47 TEMP_C=23.6 PRESS_PA=101325
+```
 
-Sensor data is periodically read and streamed over UART in a structured key=value format for easy parsing on the Raspberry Pi.
+## Getting started
 
-### Raspberry Pi (Linux Layer)
+### Arduino Nano
 
-The Raspberry Pi aggregates data from multiple sources and coordinates higher-level behavior:
+Open [nano_sensor_node.ino](nano_sensor_node.ino) in Arduino IDE, install Adafruit GFX, SSD1306 and BMP280 libraries (and their dependencies), select the correct Nano board/processor and upload. Confirm serial records at 9600 baud.
 
-- Parses UART telemetry from the Arduino Nano in a dedicated reader thread
-- Reads local sensors including:
-  - PIR motion sensor (GPIO interrupt-based)
-  - DHT11 temperature and humidity sensor
-  - MPU6050 IMU over I²C
-- Handles event-driven camera capture using `rpicam-still`
-- Formats all sensor outputs into a fixed-width, real-time console table
+### Raspberry Pi
 
-## Event-Driven Design
+Enable UART and I²C in Raspberry Pi OS, confirm the serial console does not occupy the sensor UART, and verify the actual wiring and voltage compatibility before connecting. Use a suitable level translator where a 5 V device communicates with 3.3 V Pi GPIO; never drive a Pi GPIO with 5 V.
 
-- PIR motion events trigger non-blocking photo capture using background threads.
-- Rate limiting prevents excessive camera activation during rapid motion changes.
-- Sensor reads and UART parsing are protected with thread locks to avoid race conditions.
-- Linux-side tasks are designed to never block the main loop.
+Install Python dependencies in an environment appropriate for your Pi OS:
 
-This approach ensures that motion events, sensor polling, and logging can occur concurrently without interfering with each other.
+```bash
+python -m pip install pyserial gpiozero RPi.GPIO adafruit-circuitpython-dht smbus2
+```
 
-## Data Flow
+Install the Raspberry Pi camera tools if using the camera. Change `PHOTO_DIR` in [iot_hub.py](iot_hub.py) to a writable directory on your Pi (the repository currently contains a user-specific path). Check `SERIAL_PORT` and the GPIO/I²C mappings against your hardware, then run:
 
-- Arduino Nano streams sensor telemetry over UART.
-- Raspberry Pi parses and stores the most recent MCU state in shared memory.
-- Local sensors are sampled on a fixed interval.
-- All data is printed in a deterministic, fixed-width table for live monitoring.
-- Photo capture events are recorded inline without additional log spam.
+```bash
+python iot_hub.py
+```
 
-## Design Decisions
+## Repository layout
 
-- Uses UART instead of I²C or SPI for MCU → Pi communication to simplify wiring and debugging.
-- Separates real-time sensor logic from Linux user-space to reduce timing variability.
-- Avoids excessive logging to keep terminal output readable during long runs.
-- Prioritizes robustness and clarity over maximum throughput.
+| File | Purpose |
+|---|---|
+| [nano_sensor_node.ino](nano_sensor_node.ino) | Sensor sampling, OLED output and UART encoding |
+| [iot_hub.py](iot_hub.py) | Telemetry parsing, GPIO/I²C readers, camera callback and console output |
 
-## Tech Stack
+## Status
 
-- Python (Linux orchestration)
-- Arduino C++ (MCU firmware)
-- Raspberry Pi OS
-- OpenCV camera tools (`rpicam-still`)
-- Media interfaces: GPIO, UART, I²C, ADC
-- Sensors: PIR, DHT11, MPU6050, MQ series, HC-SR04, BMP280
-
-## Notes
-
-- The system is designed for continuous operation in experimental environments.
-- Individual sensors can fail gracefully without crashing the hub.
-- This project serves as a research-grade prototype and a foundation for future sensor network expansions under Professor Caesar’s lab.
+Hardware research prototype. The repository contains the two acquisition programs, not a complete wiring diagram, calibrated sensor dataset, or formal latency/reliability test report. The MQ output is a raw ADC reading, not a calibrated gas concentration.
